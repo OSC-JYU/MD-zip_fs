@@ -14,7 +14,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Copy the application code
-COPY api.py .
+COPY api.py service.json index.md ./
 
 # Expose the port the app runs on
 EXPOSE 9004
