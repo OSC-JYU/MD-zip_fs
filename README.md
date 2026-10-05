@@ -1,129 +1,59 @@
-
 # MD-zip_fs
 
-An experimental MessyDesk wrapper for zip
+ZIP files for MessyDesk. The user help is [help/index.md](help/index.md) (served at `/help`); the
+tasks are in [service.json](service.json) (served at `/config`).
 
-The purposes of this script is to provide an endpoint to MessyDesk for zip extracting.
-This reads zip file directly from project directory of MessyDesk (_fs = file storage).
+| Task | Input | Output |
+|---|---|---|
+| `unzip` | a ZIP file | every file in it (`label` = its name, `type` by extension: pdf, image, json, csv, zip, text) |
+| `zip` (internal, set download) | `set_files`, `zip_output_name`, `db_name` | `data/<db>/tmp/<zip_output_name>`, no output file |
 
-The service writes extracted files directly to `data/<DB_NAME>/tmp` and returns a
-`response.type = "disk"` payload with file descriptors. The adapter (`elg_fs`) is
-responsible for posting these files to MessyDesk `POST /api/nomad/process/files/tmp`.
+`unzip`:
 
-Important:
-- In disk mode, `MD_PATH` is required.
-- `response.files[].path` is filename only (no absolute or directory path).
+- `params.allowed_extensions` (optional): `"pdf, txt"` or `["pdf", "txt"]`; empty unpacks every
+  file (`ZIP_ALLOWED_EXTENSIONS` sets a default).
+- Folders are flattened; files are written as `zipfs_<uuid>_<name>`, labelled with their name.
+- `__MACOSX/`, `._*`, hidden files, `Thumbs.db` and `desktop.ini` are skipped.
+- Names stored without the UTF-8 flag (Windows tools) are decoded as UTF-8 when they are.
+- Limits: `ZIP_MAX_FILES` (20 000), `ZIP_MAX_TOTAL_BYTES` (20 GB unpacked) and `ZIP_MAX_RATIO`
+  (200:1, for files over 10 MB) answer 413. A failed unzip leaves no files behind.
 
-## API
+`zip` is what MessyDesk's set download (`POST /api/sets/{rid}/files/zip/jobs`) publishes. The
+archive is written as `<name>.part` and renamed when complete, since MessyDesk serves it as soon
+as it exists. Files keep their labels (`name (2).ext` for duplicates), plus a `README.txt`. The
+answer has no output files, so the consumer only reports the job done; the archive is not a file
+of the desk.
 
-endpoint is `http://localhost:9004/process`
+## Storage modes
 
-Payload is queue message as multipart file field `message` containing JSON.
+- **Disk** (`elg_fs`) when `MD_PATH` points at the MessyDesk root (the directory with `data/`):
+  the ZIP is read from `message.file.path`, files go to `MD_PATH/data/<db>/tmp/`.
+- **HTTP** (`elg`) otherwise, or with `STORAGE_MODE=http`: the ZIP is the `content` upload and the
+  files are served once from `/files/<id>/<name>`. `zip` needs disk mode.
 
-The service extracts matching files from a zip under MessyDesk storage and stages them
-to `data/<DB_NAME>/tmp`.
+`/config` reports the adapter of the mode; `SERVICE_ID`, `SERVICE_NAME`, `SERVICE_ADAPTER` and
+`SERVICE_LOCAL_URL` override its fields (`md_service.py`, shared by the Python services).
 
-It also supports an internal `zip` task for set downloads. In that mode it:
+## Running
 
-- receives set file list through queue message payload,
-- writes resulting archive to `data/<DB_NAME>/tmp/<zip_output_name>`,
-- returns that archive as disk output for adapter handling.
-
-## Running as service (locally)
-
-Create .env file with MD_PATH like this:
-
-	MD_PATH="/home/YOUR_USERNAME/Projects/MessyDesk"
-	MD_URL="http://localhost:8200"
-
-Service loads `.env` automatically on startup.
-
-### Run with python
-
-	python api.py
-
-
-### Run with docker/podman
-
-Build and start
-
-	make build
-	make start
-
-or directly
-
-	docker run --name md-zip_fs -p 9004:9004 -e MD_URL=http://host.containers.internal:8200 -v [MESSYDESK-PATH]/data/:/app/data:Z zip-api
-
-## Adapter (MD-consumer)
-
-	TOPIC=md-zip_fs node src/index.mjs
-
-
-
-### Example API call 
-
-Run these from MD-zip_fs directory:
-
-
-
-	curl -X POST -H "Content-Type: multipart/form-data" \
-	-F "message=@test/extract.json;type=application/json" \
-	  http://localhost:9004/process
-
-
-## Config
-
-Required:
-
-- `MD_PATH`: path to the MessyDesk root (directory that contains `data/`)
-	- local Python run (host): `MD_PATH=/home/<user>/Projects/MessyDesk`
-	- container run: `MD_PATH=/app` (because host `.../MessyDesk/data` is mounted to `/app/data`)
-- `CONTAINER`: set `CONTAINER=true` when running in container
-
-Path notes:
-
-- Service resolves runtime root from `MD_PATH` and validates it contains `data/`.
-- Container mode is explicit; no container auto-detection heuristics are used.
-
-Optional:
-
-- `MD_URL` (default `http://localhost:8200`)
-- `DB_NAME` fallback when DB name cannot be inferred from `file.path`
-- `ZIP_ALLOWED_EXTENSIONS` (comma-separated, e.g. `txt,jpg,jpeg,png,pdf`)
-- `REQUEST_READ_CHUNK_SIZE` (bytes)
-- `COPY_CHUNK_SIZE` (bytes)
-- `MD_CALLBACK_WORKERS`
-- `MD_CALLBACK_CONNECT_TIMEOUT`
-- `MD_CALLBACK_READ_TIMEOUT`
-- `MD_CALLBACK_RETRIES`
-- `MD_CALLBACK_RETRY_BACKOFF_SEC`
-- `LOG_LEVEL` (default `INFO`)
-
-## Disk response contract
-
-Example file item:
-
-```json
-{
-	"path": "zipfs_abcd1234_file.txt",
-	"label": "file.txt",
-	"type": "text",
-	"extension": "txt"
-}
+```bash
+make build
+make start      # disk mode: mounts $MD_PATH/data at /md/data
 ```
 
-The adapter forwards each file with `tmp_path` set to filename only.
+The service listens on port 9004. `make` uses podman; `CONTAINER_RUNTIME=docker make build` for
+Docker. `nomad.hcl` runs it in disk mode with MessyDesk's data at `/md`.
 
-## Testing
+### Example call (disk mode)
 
-The service can be tested without a running MessyDesk backend.
-Tests use a temporary local `MD_PATH` and validate disk-mode responses.
+	curl -F 'message={"task":{"id":"unzip"},"file":{"@rid":"#1:1","label":"a.zip","path":"data/messydesk/projects/1_1/files/a.zip"}};type=application/json' \
+	  http://localhost:9004/process
 
-Run:
+## Tests
 
-	python -m unittest -v test/test_api.py
+```bash
+make test
+```
 
-
-
-
-
+Runs `test/test_api.py` in the service image: unzip in both modes, junk and Windows names, the
+filter, the limits, bad input and paths, the set ZIP, and the routes.

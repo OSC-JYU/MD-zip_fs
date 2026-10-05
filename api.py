@@ -1,398 +1,225 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
-import os
-from dotenv import load_dotenv
-import uuid
+"""ZIP files for MessyDesk.
+
+unzip  (user task) extracts the files of a ZIP as new files of the desk. In disk mode the ZIP is
+       read from message.file.path and the files are written to MessyDesk's data/<db>/tmp; over
+       HTTP the ZIP is the `content` upload and the files are served from /files.
+zip    (internal) packs the files of a set into data/<db>/tmp/<zip_output_name> for a set
+       download; MessyDesk serves the file when it appears. Disk mode only.
+
+See md_storage.py for the storage modes and md_service.py for /config, /help and /health.
+"""
 import json
-import zipfile
+import logging
+import os
 import shutil
 import time
-from typing import Any, Dict, List, Optional
-import logging
+import uuid
+import zipfile
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
-MD_URL = os.getenv("MD_URL", "http://localhost:8200")
-MD_PATH_ENV = os.getenv("MD_PATH", "")
-CONTAINER_MODE = os.getenv("CONTAINER", "").strip().lower() in ("1", "true", "yes", "on")
-STORAGE_MODE = (os.getenv("STORAGE_MODE") or os.getenv("FILE_STORAGE_MODE") or "disk").strip().lower()
-DEFAULT_ALLOWED_EXTENSIONS = ('txt', 'jpg', 'jpeg', 'png', 'pdf', 'json')
-REQUEST_READ_CHUNK_SIZE = int(os.getenv("REQUEST_READ_CHUNK_SIZE", str(1024 * 1024)))
-COPY_CHUNK_SIZE = int(os.getenv("COPY_CHUNK_SIZE", str(1024 * 1024)))
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+
+import md_service
+import md_storage
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 logger = logging.getLogger("md-zip-fs")
 
-SERVICE_DESCRIPTOR_PATH = Path(os.getenv("SERVICE_DESCRIPTOR_PATH", "./service.json")).resolve()
-SERVICE_HELP_PATH = Path(os.getenv("SERVICE_HELP_PATH", "./index.md")).resolve()
-SERVICE_HELP_FALLBACK_PATH = Path(os.getenv("SERVICE_HELP_FALLBACK_PATH", "./README.md")).resolve()
-SERVICE_ID_OVERRIDE = os.getenv("SERVICE_ID")
-SERVICE_NAME_OVERRIDE = os.getenv("SERVICE_NAME")
-SERVICE_ADAPTER_OVERRIDE = os.getenv("SERVICE_ADAPTER")
-SERVICE_LOCAL_URL_OVERRIDE = os.getenv("SERVICE_LOCAL_URL")
+OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "./output")).resolve()
+COPY_CHUNK_SIZE = int(os.getenv("COPY_CHUNK_SIZE", str(1024 * 1024)))
+# Limits against ZIP bombs: files and bytes after extraction, and the compression ratio.
+MAX_FILES = int(os.getenv("ZIP_MAX_FILES", "20000"))
+MAX_TOTAL_BYTES = int(os.getenv("ZIP_MAX_TOTAL_BYTES", str(20 * 1024 ** 3)))
+MAX_RATIO = float(os.getenv("ZIP_MAX_RATIO", "200"))
+OUTPUT_MAX_AGE_SECONDS = int(os.getenv("OUTPUT_MAX_AGE_SECONDS", str(24 * 3600)))
 
-
-def resolve_md_root(md_path_env: str, container_mode: bool) -> str:
-    """Resolve runtime MessyDesk root across host/container layouts.
-
-    Expected root is the directory that contains the `data/` directory.
-    """
-    if STORAGE_MODE == "disk" and (not isinstance(md_path_env, str) or not md_path_env.strip()):
-        raise RuntimeError("MD_PATH must be set when STORAGE_MODE=disk")
-
-    candidates = []
-    if isinstance(md_path_env, str) and md_path_env.strip():
-        raw = os.path.abspath(md_path_env.strip())
-        # Accept either repository root or direct data directory.
-        if os.path.basename(raw) == 'data':
-            candidates.append(os.path.dirname(raw))
-        candidates.append(raw)
-
-    # Container mode is explicit.
-    if container_mode:
-        candidates.append('/app')
-
-    cwd = os.path.abspath('.')
-    candidates.append(cwd)
-
-    seen = set()
-    existing_dirs = []
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        if os.path.isdir(os.path.join(candidate, 'data')):
-            return candidate
-        if os.path.isdir(candidate):
-            existing_dirs.append(candidate)
-
-    # If caller gave a valid directory but data/ is created later, accept it.
-    if existing_dirs:
-        return existing_dirs[0]
-
-    raise RuntimeError(
-        "Could not resolve MessyDesk data root. Set MD_PATH to the MessyDesk root "
-        "(contains data/). If running in container, set CONTAINER=true and MD_PATH=/app."
-    )
-
-
-try:
-    MD_ROOT = resolve_md_root(MD_PATH_ENV, CONTAINER_MODE)
-except RuntimeError as err:
-    print(f"ERROR: {err} \nexiting...")
-    exit(1)
-
-app = FastAPI(
-    title="zip API",
-    description="API for zip",
-    version="1.0.0"
-)
-
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins
-    allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods
-    allow_headers=["*"],  # Allows all headers
-)
-
-UPLOAD_DIR = "./output"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+app = FastAPI(title="MD-zip_fs", description="ZIP files for MessyDesk")
 
 
 def log_event(level: str, event: str, **fields):
-    record = {"event": event, **fields}
-    log_line = json.dumps(record, default=str)
-    getattr(logger, level, logger.info)(log_line)
+    getattr(logger, level, logger.info)(json.dumps({"event": event, **fields}, default=str))
 
 
-def get_db_name_from_file_path(file_path: str) -> str:
-    """Infer database name from MessyDesk file path, fallback to env/default."""
-    path_parts = file_path.replace('\\\\', '/').split('/')
-    if len(path_parts) >= 2 and path_parts[0] == 'data' and path_parts[1]:
-        return path_parts[1]
-    return os.getenv("DB_NAME", "messydesk")
+# ---- unzip --------------------------------------------------------------------------------
 
 
-def get_project_rid(file_node: dict, zip_file: str) -> Optional[str]:
-    """Prefer message project_rid; fallback to parsing from file path."""
-    rid = file_node.get('project_rid')
-    if isinstance(rid, str) and rid:
-        return rid
-
-    normalized = zip_file.replace('\\\\', '/')
-    marker = '/projects/'
-    if marker not in normalized:
-        return None
-
-    try:
-        segment = normalized.split(marker, 1)[1].split('/', 1)[0]
-    except Exception:
-        return None
-
-    if not segment:
-        return None
-
-    parsed = segment.replace('_', ':')
-    if not parsed.startswith('#'):
-        parsed = '#' + parsed
-    return parsed
-
-
-def resolve_md_relative_path(relative_path: str) -> str:
-    """Resolve a MessyDesk relative path under MD_PATH and block traversal/absolute input."""
-    if not isinstance(relative_path, str) or not relative_path.strip():
-        raise HTTPException(400, "Invalid file.path")
-    if os.path.isabs(relative_path):
-        raise HTTPException(400, "file.path must be relative to MD_PATH")
-
-    md_root = os.path.abspath(MD_ROOT)
-    resolved = os.path.abspath(os.path.join(md_root, relative_path))
-    if resolved != md_root and not resolved.startswith(md_root + os.sep):
-        raise HTTPException(400, "file.path is outside MD_PATH")
-    return resolved
-
-
-def normalize_extensions(values) -> tuple:
-    normalized = []
-    for item in values:
-        if not item:
-            continue
-        ext = str(item).lower().strip()
-        if ext.startswith('.'):
-            ext = ext[1:]
-        if ext:
-            normalized.append(ext)
-    return tuple(dict.fromkeys(normalized))
-
-
-def parse_extension_value(value: Any) -> tuple:
-    if isinstance(value, list):
-        return normalize_extensions(value)
+def parse_extensions(value: Any) -> Optional[set]:
+    """allowed_extensions: "pdf, txt" or ["pdf", "txt"]; None (everything) when empty."""
     if isinstance(value, str):
         raw = value.strip()
-        if not raw:
-            return tuple()
-        # Accept JSON array string (e.g. ["pdf", "txt"]) or comma/space separated text.
-        if raw.startswith('[') and raw.endswith(']'):
+        if raw.startswith("[") and raw.endswith("]"):
             try:
-                loaded = json.loads(raw)
-                if isinstance(loaded, list):
-                    return normalize_extensions(loaded)
-            except Exception:
-                pass
-        separators_normalized = raw.replace(';', ',').replace(' ', ',')
-        return normalize_extensions([part for part in separators_normalized.split(',') if part])
-    return tuple()
-
-
-def get_allowed_extensions(task: dict, task_id: Optional[str] = None) -> Optional[tuple]:
-    """Resolve allowed extensions.
-
-    For unzip, default is no filtering (extract all files) unless task/env sets
-    allowed extensions explicitly.
-    """
-    params = task.get('params', {}) if isinstance(task, dict) else {}
-    # Prefer explicit task params in this order.
-    for key in ('allowed_extensions', 'extensions', 'include_extensions'):
-        parsed = parse_extension_value(params.get(key))
-        if parsed:
-            return parsed
-
-    from_env = os.getenv('ZIP_ALLOWED_EXTENSIONS')
-    if from_env:
-        parsed = normalize_extensions(from_env.split(','))
-        if parsed:
-            return parsed
-
-    # Unzip should not silently drop files by extension when no filter is set.
-    if task_id == 'unzip':
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                value = raw
+        if isinstance(value, str):
+            value = value.replace(";", ",").replace(" ", ",").split(",")
+    if not isinstance(value, list):
         return None
-
-    return DEFAULT_ALLOWED_EXTENSIONS
-
-
-def get_db_name_from_abs_path(file_path: str) -> Optional[str]:
-    normalized = file_path.replace('\\', '/')
-    parts = [part for part in normalized.split('/') if part]
-    for idx, part in enumerate(parts):
-        if part == 'data' and idx + 1 < len(parts):
-            return parts[idx + 1]
-    return None
+    found = {str(v).strip().lower().lstrip(".") for v in value if str(v).strip().strip(".")}
+    return found or None
 
 
-def resolve_any_md_path(file_path: str) -> str:
-    """Resolve absolute or MD-relative paths under MD_PATH and block traversal."""
-    if not isinstance(file_path, str) or not file_path.strip():
-        raise HTTPException(400, "Invalid file path in set_files")
-
-    md_root = os.path.abspath(MD_ROOT)
-    if os.path.isabs(file_path):
-        resolved = os.path.abspath(file_path)
-        if resolved != md_root and not resolved.startswith(md_root + os.sep):
-            raise HTTPException(400, "Absolute file path is outside MD_PATH")
-        return resolved
-
-    return resolve_md_relative_path(file_path)
+def entry_name(info: zipfile.ZipInfo) -> str:
+    """The entry's file name. ZIPs made on Windows store names in the old DOS code page (cp437)
+    unless they set the UTF-8 flag; names that are really UTF-8 are recovered (ä, ö, å)."""
+    name = info.filename
+    if not info.flag_bits & 0x800:
+        try:
+            name = name.encode("cp437").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    return name
 
 
-def sanitize_zip_filename(name: Optional[str], fallback_prefix: str = "set") -> str:
-    candidate = os.path.basename(name) if isinstance(name, str) and name.strip() else ""
-    if not candidate:
-        candidate = f"{fallback_prefix}_{uuid.uuid4().hex}.zip"
-    if not candidate.lower().endswith('.zip'):
-        candidate = candidate + '.zip'
-    return candidate
+def is_junk(name: str) -> bool:
+    """macOS resource forks and folders, and hidden files, are not files of the desk."""
+    parts = name.replace("\\", "/").split("/")
+    return any(p == "__MACOSX" for p in parts) or os.path.basename(name).startswith(".") or os.path.basename(name) in ("Thumbs.db", "desktop.ini")
 
 
-def infer_file_type(filename: str) -> str:
-    ext = os.path.splitext(filename)[1].lower().lstrip('.')
-    if ext in {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'}:
-        return 'image'
-    if ext == 'json':
-        return 'json'
-    if ext == 'csv':
-        return 'csv'
-    if ext == 'pdf':
-        return 'pdf'
-    if ext == 'zip':
-        return 'zip'
-    return 'text'
+def file_type(name: str) -> str:
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    if ext in {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff"}:
+        return "image"
+    if ext in {"json", "csv", "pdf", "zip"}:
+        return ext
+    return "text"
 
 
-def to_disk_response(task_id: str, files: List[Dict[str, Any]], **extra: Any) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {
-        "task": task_id,
-        "response": {
-            "type": "disk",
-            "files": files,
-        },
-    }
-    payload.update(extra)
-    return payload
+def select_entries(archive: zipfile.ZipFile, allowed: Optional[set]) -> List[tuple]:
+    """(entry, name) of the files to extract, after the junk, the extension filter and the limits."""
+    chosen = []
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        name = entry_name(info)
+        base = os.path.basename(name.replace("\\", "/"))
+        if not base or is_junk(name):
+            continue
+        if allowed is not None and os.path.splitext(base)[1].lower().lstrip(".") not in allowed:
+            continue
+        chosen.append((info, base))
+    if len(chosen) > MAX_FILES:
+        raise HTTPException(413, f"The ZIP has {len(chosen)} files; at most {MAX_FILES} are extracted")
+    total = sum(info.file_size for info, _ in chosen)
+    if total > MAX_TOTAL_BYTES:
+        raise HTTPException(413, f"The ZIP expands to {total} bytes; the limit is {MAX_TOTAL_BYTES}")
+    for info, base in chosen:
+        # small files can compress very well (blank text); only large ones are checked
+        if info.file_size > 10 * 1024 ** 2 and info.compress_size and info.file_size / info.compress_size > MAX_RATIO:
+            raise HTTPException(413, f"{base} is compressed {info.file_size // info.compress_size}:1, which looks like a ZIP bomb")
+    return chosen
 
 
-def load_service_descriptor() -> Dict[str, Any]:
+def extract(zip_path: Path, target_dir: Path, allowed: Optional[set]) -> List[Dict[str, Any]]:
+    """Extracts into target_dir under unique names; on failure nothing is left behind."""
+    written: List[Path] = []
+    outputs = []
     try:
-        descriptor = json.loads(SERVICE_DESCRIPTOR_PATH.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=500, detail=f"Descriptor file not found: {SERVICE_DESCRIPTOR_PATH}") from exc
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=500, detail=f"Descriptor file is not valid JSON: {exc}") from exc
-
-    if not isinstance(descriptor, dict):
-        raise HTTPException(status_code=500, detail="Descriptor root must be a JSON object")
-
-    if SERVICE_ID_OVERRIDE:
-        descriptor["id"] = SERVICE_ID_OVERRIDE
-    if SERVICE_NAME_OVERRIDE:
-        descriptor["name"] = SERVICE_NAME_OVERRIDE
-    if SERVICE_ADAPTER_OVERRIDE:
-        descriptor["adapter"] = SERVICE_ADAPTER_OVERRIDE
-    if SERVICE_LOCAL_URL_OVERRIDE:
-        descriptor["local_url"] = SERVICE_LOCAL_URL_OVERRIDE
-
-    return descriptor
-
-
-def load_help_markdown() -> str:
-    for candidate in (SERVICE_HELP_PATH, SERVICE_HELP_FALLBACK_PATH):
-        if candidate.exists() and candidate.is_file():
-            return candidate.read_text(encoding="utf-8")
-    raise HTTPException(status_code=404, detail="Help markdown file not found")
+        with zipfile.ZipFile(zip_path) as archive:
+            chosen = select_entries(archive, allowed)
+            if not chosen:
+                raise HTTPException(404, "No files to extract" + (f" with the extensions {', '.join(sorted(allowed))}" if allowed else ""))
+            for info, base in chosen:
+                target = target_dir / f"zipfs_{uuid.uuid4().hex}_{base}"
+                written.append(target)
+                with archive.open(info) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=COPY_CHUNK_SIZE)
+                ext = os.path.splitext(base)[1].lower().lstrip(".")
+                outputs.append({"path": target.name, "label": base, "type": file_type(base), "extension": ext or "bin"})
+    except zipfile.BadZipFile:
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise HTTPException(400, "Invalid or corrupted ZIP file")
+    except BaseException:
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise
+    return outputs
 
 
-def create_set_zip_in_tmp(request_json: dict) -> dict:
-    set_files = request_json.get('set_files')
-    if not isinstance(set_files, list) or len(set_files) == 0:
+# ---- zip (set download) -------------------------------------------------------------------
+
+
+def safe_zip_name(name: Any) -> str:
+    base = os.path.basename(str(name or "")).strip()
+    if not base:
+        base = f"set_{uuid.uuid4().hex}.zip"
+    return base if base.lower().endswith(".zip") else base + ".zip"
+
+
+def unique_arcname(name: str, used: set) -> str:
+    """Two files of a set can have the same label; the second becomes name (2).ext."""
+    if name not in used:
+        used.add(name)
+        return name
+    stem, ext = os.path.splitext(name)
+    n = 2
+    while f"{stem} ({n}){ext}" in used:
+        n += 1
+    used.add(f"{stem} ({n}){ext}")
+    return f"{stem} ({n}){ext}"
+
+
+def create_set_zip(message: Dict[str, Any]) -> Dict[str, Any]:
+    set_files = message.get("set_files")
+    if not isinstance(set_files, list) or not set_files:
         raise HTTPException(400, "Missing required field: set_files")
+    db_name = str(message.get("db_name") or os.getenv("DB_NAME", "messydesk"))
+    if "/" in db_name or db_name.startswith("."):
+        raise HTTPException(400, "Invalid db_name")
+    tmp_dir = md_storage.MD_ROOT / "data" / db_name / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    name = safe_zip_name(message.get("zip_output_name"))
+    final_path = tmp_dir / name
+    partial_path = tmp_dir / (name + ".part")
 
-    set_rid = request_json.get('set_rid')
-    if not set_rid and isinstance(request_json.get('file'), dict):
-        set_rid = request_json['file'].get('@rid')
-
-    db_name = request_json.get('db_name')
-    if not db_name:
-        for item in set_files:
-            if isinstance(item, dict) and isinstance(item.get('path'), str):
-                maybe_db = get_db_name_from_file_path(item['path']) if not os.path.isabs(item['path']) else get_db_name_from_abs_path(item['path'])
-                if maybe_db:
-                    db_name = maybe_db
-                    break
-    if not db_name:
-        db_name = os.getenv("DB_NAME", "messydesk")
-
-    tmp_root = os.path.join(MD_ROOT, "data", db_name, "tmp")
-    os.makedirs(tmp_root, exist_ok=True)
-
-    output_name = sanitize_zip_filename(request_json.get('zip_output_name'), "set")
-    final_zip_path = os.path.join(tmp_root, output_name)
-    partial_zip_path = final_zip_path + ".part"
-
-    if os.path.exists(partial_zip_path):
-        os.remove(partial_zip_path)
-
-    zipped_files = 0
-    skipped_files = 0
-    file_names = []
-
+    zipped, skipped, used = [], 0, set()
     try:
-        with zipfile.ZipFile(partial_zip_path, 'w', compression=zipfile.ZIP_STORED) as archive:
+        with zipfile.ZipFile(partial_path, "w", compression=zipfile.ZIP_STORED) as archive:
             for entry in set_files:
-                if not isinstance(entry, dict):
-                    skipped_files += 1
-                    continue
-
-                file_path = entry.get('path')
-                if not isinstance(file_path, str):
-                    skipped_files += 1
-                    continue
-
                 try:
-                    abs_path = resolve_any_md_path(file_path)
-                except HTTPException:
-                    skipped_files += 1
+                    source = md_storage.resolve_input_path(entry.get("path") if isinstance(entry, dict) else None)
+                except md_storage.StorageError:
+                    skipped += 1
                     continue
-
-                if not os.path.exists(abs_path):
-                    skipped_files += 1
-                    continue
-
-                arc_name = entry.get('original_filename') or entry.get('label') or os.path.basename(abs_path)
-                archive.write(abs_path, arcname=arc_name)
-                file_names.append(arc_name)
-                zipped_files += 1
-
-            if zipped_files == 0:
-                raise HTTPException(404, "No valid files found to zip")
-
+                arcname = unique_arcname(os.path.basename(str(entry.get("original_filename") or entry.get("label") or source.name)), used)
+                archive.write(source, arcname=arcname)
+                zipped.append(arcname)
+            if not zipped:
+                raise HTTPException(404, "No files of the set were found")
             readme = [
-                "MessyDesk set output",
-                f"Created on: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
-                f"Set ID: {set_rid or 'unknown'}",
-                f"Files included: {zipped_files}",
+                "MessyDesk set",
+                f"Created: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+                f"Set: {message.get('set_rid') or 'unknown'}",
+                f"Files: {len(zipped)}" + (f" ({skipped} could not be found)" if skipped else ""),
                 "",
-                "File list:",
-                *file_names,
+                *zipped,
             ]
-            archive.writestr('README.txt', "\n".join(readme) + "\n")
-
-        # Atomic rename marks zip as ready for backend downloader.
-        os.replace(partial_zip_path, final_zip_path)
+            archive.writestr(unique_arcname("README.txt", used), "\n".join(readme) + "\n")
+        # MessyDesk serves the ZIP as soon as it exists, so it appears only when complete
+        os.replace(partial_path, final_path)
     finally:
-        if os.path.exists(partial_zip_path):
-            os.remove(partial_zip_path)
+        partial_path.unlink(missing_ok=True)
+    return {"zip_output_name": name, "zipped_files": len(zipped), "skipped_files": skipped}
 
-    return {
-        "status": "success",
-        "zip_output_name": output_name,
-        "zip_abs_path": final_zip_path,
-        "zip_tmp_path": f"data/{db_name}/tmp/{output_name}",
-        "zipped_files": zipped_files,
-        "skipped_files": skipped_files,
-    }
+
+# ---- routes -------------------------------------------------------------------------------
+
+
+def sweep_stale_outputs() -> None:
+    """HTTP-mode outputs nobody downloaded (a failed consumer job leaves them behind)."""
+    limit = time.time() - OUTPUT_MAX_AGE_SECONDS
+    for entry in OUTPUT_DIR.iterdir() if OUTPUT_DIR.is_dir() else []:
+        try:
+            if entry.is_dir() and entry.stat().st_mtime < limit:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
 
 
 @app.get("/")
@@ -400,242 +227,93 @@ async def root():
     return {"message": "zip API for MessyDesk"}
 
 
-@app.get("/health")
-async def health() -> Dict[str, Any]:
-    return {"status": "ok", "service": "md-zip_fs"}
-
-
-@app.get("/config")
-async def config() -> Dict[str, Any]:
-    return load_service_descriptor()
-
-
-@app.get("/help")
-async def help_markdown() -> PlainTextResponse:
-    markdown = load_help_markdown()
-    return PlainTextResponse(markdown, media_type="text/markdown")
-
-
 @app.post("/process")
-async def process_files(
-    message: UploadFile = File(...)
-):
-    process_rid = None
-    source_file_rid = None
-    output_set = None
-    extracted_count = 0
-    output_files: List[Dict[str, Any]] = []
-    status = "failed"
-    start_time = time.time()
-    print("Received /process request, starting processing...")
+async def process_files(message: UploadFile = File(...), content: Optional[UploadFile] = File(None)):
+    started = time.time()
+    try:
+        msg = json.loads((await message.read()).decode("utf-8"))
+        if isinstance(msg, str):
+            msg = json.loads(msg)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise HTTPException(400, f"Invalid message: {err}")
+    if not isinstance(msg, dict):
+        raise HTTPException(400, "The message must be a JSON object")
+    task = msg.get("task") if isinstance(msg.get("task"), dict) else {}
+    task_id = task.get("id")
+    params = task.get("params") if isinstance(task.get("params"), dict) else {}
 
     try:
-        log_event("info", "process_start")
+        if task_id == "zip":
+            if not md_storage.DISK_MODE:
+                raise HTTPException(400, "Packing a set needs disk mode (MD_PATH)")
+            result = await run_in_threadpool(create_set_zip, msg)
+            log_event("info", "zip_done", set=msg.get("set_rid"), seconds=round(time.time() - started, 2), **result)
+            # No output file: MessyDesk serves the ZIP from tmp/ itself (a set download is not
+            # a file of the desk), so the consumer only reports the job done.
+            return {"task": "zip", "response": {"type": "disk", "files": [], **result}}
 
-        # Parse message JSON in-memory to avoid disk roundtrip overhead.
-        request_chunks = []
-        while True:
-            chunk = await message.read(REQUEST_READ_CHUNK_SIZE)
-            if not chunk:
-                break
-            request_chunks.append(chunk)
-        request_json = json.loads(b"".join(request_chunks).decode("utf-8"))
-        print(f"Received request: {json.dumps(request_json, indent=2)}")
+        if task_id != "unzip":
+            raise HTTPException(400, f"Unsupported task: {task_id}")
+        allowed = parse_extensions(params.get("allowed_extensions") or os.getenv("ZIP_ALLOWED_EXTENSIONS"))
 
-        log_event("info", "request_parsed", has_payload=isinstance(request_json, dict))
+        if content is not None:
+            # HTTP mode: the ZIP is the upload, the files are served from /files/<id>/
+            sweep_stale_outputs()
+            output_id = uuid.uuid4().hex
+            out_dir = OUTPUT_DIR / output_id
+            out_dir.mkdir(parents=True)
+            upload = out_dir / ".input.zip"
+            try:
+                with open(upload, "wb") as handle:
+                    shutil.copyfileobj(content.file, handle, COPY_CHUNK_SIZE)
+                files = await run_in_threadpool(extract, upload, out_dir, allowed)
+            except BaseException:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                raise
+            finally:
+                upload.unlink(missing_ok=True)
+            log_event("info", "unzip_done", mode="http", files=len(files), seconds=round(time.time() - started, 2))
+            return {"task": "unzip", "response": {"type": "stored", "uri": [
+                {"uri": f"/files/{output_id}/{f['path']}", "label": f["label"], "type": f["type"]} for f in files
+            ]}}
 
-        # Validate
-        if not isinstance(request_json, dict):
-            raise HTTPException(400, "Request payload must be a JSON object")
-
-        task = request_json.get('task', {})
-        task_id = task.get('id') if isinstance(task, dict) else None
-        if not task_id:
-            raise HTTPException(400, "Missing required fields: task.id")
-
-        # Set zip export task writes archive to MessyDesk tmp and returns file descriptor.
-        if task_id == 'zip':
-            process_obj = request_json.get('process', {})
-            if isinstance(process_obj, dict):
-                process_rid = process_obj.get('@rid')
-            source_file = request_json.get('file', {})
-            if isinstance(source_file, dict):
-                source_file_rid = source_file.get('@rid')
-            output_set = request_json.get('set_rid') or request_json.get('output_set')
-
-            result = create_set_zip_in_tmp(request_json)
-            end_time = time.time()
-            status = "success"
-            archive_label = result.get("zip_output_name") or os.path.basename(result["zip_abs_path"])
-            archive_ext = os.path.splitext(archive_label)[1].lower().lstrip('.') or 'zip'
-            output_files = [
-                {
-                    "path": archive_label,
-                    "label": archive_label,
-                    "type": "zip",
-                    "extension": archive_ext,
-                }
-            ]
-            log_event(
-                "info",
-                "process_summary",
-                status=status,
-                process_rid=process_rid,
-                source_file_rid=source_file_rid,
-                output_set=output_set,
-                total_files=result.get('zipped_files', 0),
-                successful_uploads=1,
-                failed_uploads=result.get('skipped_files', 0),
-                duration_sec=round(end_time - start_time, 3),
-                zip_output_name=result.get('zip_output_name'),
-            )
-            return to_disk_response(
-                task_id,
-                output_files,
-                execution_time=round(end_time - start_time, 1),
-                status=status,
-                zipped_files=result.get("zipped_files", 0),
-                skipped_files=result.get("skipped_files", 0),
-            )
-
-        if 'file' not in request_json or 'path' not in request_json['file']:
-            raise HTTPException(400, "Missing required fields: file.path")
-
-        file_node = request_json.get('file')
-        if not isinstance(file_node, dict):
-            raise HTTPException(400, "Invalid file object")
-        zip_file = file_node.get('path')
-        source_file_rid = file_node.get('@rid')
-        if not isinstance(zip_file, str):
-            raise HTTPException(400, "Invalid file.path")
-        zip_path = resolve_md_relative_path(zip_file)
-        if not os.path.exists(zip_path):
-            raise HTTPException(404, "Zip file not found")
-        db_name = get_db_name_from_file_path(zip_file)
-        tmp_root = os.path.join(MD_ROOT, "data", db_name, "tmp")
-        os.makedirs(tmp_root, exist_ok=True)
-        process_obj = request_json.get('process', {})
-        if isinstance(process_obj, dict):
-            process_rid = process_obj.get('@rid')
-        output_set = request_json.get('output_set')
-        log_event(
-            "info",
-            "process_context",
-            process_rid=process_rid,
-            source_file_rid=source_file_rid,
-            output_set=output_set,
-            zip_path=zip_path,
-            tmp_root=tmp_root,
-        )
-
-        project_rid = get_project_rid(file_node, zip_file)
-        if not project_rid:
-            raise HTTPException(400, "Could not determine project_rid from message or file path")
-
-        task = request_json.get('task')
-        if not isinstance(task, dict):
-            raise HTTPException(400, "Invalid task object")
-        allowed_extensions = get_allowed_extensions(task, task_id)
-        try:
-            with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                allowed_files = []
-                for item in zip_ref.infolist():
-                    if item.is_dir():
-                        continue
-                    base_name = os.path.basename(item.filename)
-                    if not base_name:
-                        continue
-                    if allowed_extensions is None:
-                        allowed_files.append(item)
-                    else:
-                        ext = os.path.splitext(base_name)[1].lower().lstrip('.')
-                        if ext in allowed_extensions:
-                            allowed_files.append(item)
-
-                total_allowed = len(allowed_files)
-                for _, file in enumerate(allowed_files, start=1):
-                    extracted_count += 1
-                    safe_name = os.path.basename(file.filename)
-                    tmp_filename = f"zipfs_{uuid.uuid4().hex}_{safe_name}"
-                    dest_path = os.path.join(tmp_root, tmp_filename)
-
-                    # Stream extract directly to data/<db>/tmp.
-                    with zip_ref.open(file, 'r') as src, open(dest_path, 'wb') as dst:
-                        shutil.copyfileobj(src, dst, length=COPY_CHUNK_SIZE)
-
-                    ext = os.path.splitext(safe_name)[1].lower().lstrip('.')
-                    output_files.append(
-                        {
-                            "path": tmp_filename,
-                            "label": safe_name,
-                            "type": infer_file_type(safe_name),
-                            "extension": ext or "bin",
-                        }
-                    )
-
-                if total_allowed == 0:
-                    raise HTTPException(404, "No files matching allowed extensions found in zip")
-
-        except zipfile.BadZipFile:
-            raise HTTPException(400, "Invalid or corrupted zip file")
-        except HTTPException:
-            raise
-        except Exception as e:
-            log_event("error", "zip_processing_error", process_rid=process_rid, error=str(e))
-            raise HTTPException(500, f"Error processing zip file: {str(e)}")
-
-        end_time = time.time()
-        status = "success"
-        log_event(
-            "info",
-            "process_summary",
-            status=status,
-            process_rid=process_rid,
-            source_file_rid=source_file_rid,
-            output_set=output_set,
-            total_files=extracted_count,
-            successful_uploads=len(output_files),
-            failed_uploads=0,
-            duration_sec=round(end_time - start_time, 3),
-        )
-        return to_disk_response(
-            task_id,
-            output_files,
-            execution_time=round(end_time - start_time, 1),
-            total_files=extracted_count,
-            current_file=extracted_count,
-            status=status,
-        )
-
+        zip_path = md_storage.message_input_path(msg)
+        files = await run_in_threadpool(extract, zip_path, md_storage.tmp_dir(msg), allowed)
+        log_event("info", "unzip_done", mode="disk", file=str(zip_path), files=len(files), seconds=round(time.time() - started, 2))
+        return {"task": "unzip", **md_storage.disk_response(files)}
+    except md_storage.StorageError as err:
+        raise HTTPException(400, str(err))
     except HTTPException:
-        end_time = time.time()
-        if status == "failed":
-            log_event(
-                "warning",
-                "process_summary",
-                status="failed",
-                process_rid=process_rid,
-                source_file_rid=source_file_rid,
-                output_set=output_set,
-                total_files=extracted_count,
-                successful_uploads=len(output_files),
-                failed_uploads=0,
-                duration_sec=round(end_time - start_time, 3),
-            )
         raise
-    except Exception as e:
-        log_event("error", "process_unhandled_exception", process_rid=process_rid, error=str(e))
-        raise HTTPException(500, f"Processing failed: {str(e)}")
+    except Exception as err:
+        log_event("error", "process_failed", task=task_id, error=str(err))
+        raise HTTPException(500, f"Processing failed: {err}")
+
+
+@app.get("/files/{output_id}/{filename}")
+def serve_file(output_id: str, filename: str, background_tasks: BackgroundTasks):
+    path = (OUTPUT_DIR / output_id / filename).resolve()
+    if path.parent.parent != OUTPUT_DIR or not path.is_file() or filename.startswith("."):
+        raise HTTPException(404, "File not found")
+
+    def remove(p: Path) -> None:
+        p.unlink(missing_ok=True)
+        try:
+            p.parent.rmdir()  # the job dir goes with its last file
+        except OSError:
+            pass
+
+    background_tasks.add_task(remove, path)
+    return FileResponse(path)
+
+
+# /config (service.json with the adapter of the storage mode), /help (help/index.md), /health
+md_service.add_routes(app)
 
 
 if __name__ == "__main__":
     import uvicorn
-    log_event(
-        "info",
-        "service_start",
-        md_url=MD_URL,
-        md_path_env=MD_PATH_ENV,
-        container_mode=CONTAINER_MODE,
-        md_root=MD_ROOT,
-    )
-    uvicorn.run(app, host="0.0.0.0", port=9004)
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    log_event("info", "service_start", storage=md_storage.describe_mode())
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "9004")))

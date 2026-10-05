@@ -1,23 +1,21 @@
-# Use Python 3.9 as base image
-FROM python:3.9-slim
+FROM python:3.12-slim
 
-# Set working directory
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=9004
+
 WORKDIR /app
 
-# Create data directory for mounting
-RUN mkdir -p /app/data
-
-# Copy requirements file
 COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Install dependencies
-RUN pip install --no-cache-dir -r requirements.txt && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY api.py md_storage.py md_service.py service.json ./
+COPY help/index.md ./help/index.md
 
-# Copy the application code
-COPY api.py service.json index.md ./
+# output/ (HTTP mode) belongs to the user the service runs as (uid 1000, as in the compose stack)
+RUN mkdir -p output && chown -R 1000:1000 /app/output
+USER 1000
 
-# Expose the port the app runs on
 EXPOSE 9004
 
-# Command to run the application
-CMD ["python", "api.py"] 
+CMD ["python", "api.py"]

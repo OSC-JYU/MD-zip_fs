@@ -1,46 +1,36 @@
-IMAGES := $(shell docker images -f "dangling=true" -q)
-CONTAINERS := $(shell docker ps -a -q -f status=exited)
-VOLUME := md-zip_fs
-VERSION := 0.1
-REPOSITORY := messydesk
+CONTAINER_RUNTIME ?= podman
+VERSION := 0.2
+REPOSITORY := localhost/messydesk
 IMAGE := md-zip_fs
+LOCAL_IMAGE := $(REPOSITORY)/$(IMAGE):$(VERSION)
 
 ifneq (,$(wildcard .env))
     include .env
     export
 endif
 
-ifeq ($(MD_PATH),)
-    $(error MD_PATH is not set. Please set it in .env file or environment)
-endif
-
-
-
-print-env:
-	@echo "MD_PATH: $(MD_PATH)"
-
-clean:
-	docker rm -f $(CONTAINERS)
-	docker rmi -f $(IMAGES)
-
 build:
-	docker build -t $(REPOSITORY)/$(IMAGE):$(VERSION) .
+	$(CONTAINER_RUNTIME) build -t $(LOCAL_IMAGE) .
 
+# Disk mode: MD_PATH is the MessyDesk root (the directory with data/), mounted at /md.
 start:
-	docker run -d --replace --name $(IMAGE) \
+	$(CONTAINER_RUNTIME) run -d --replace --name $(IMAGE) \
 		-p 9004:9004 \
-		-e MD_URL=http://host.containers.internal:8200 \
-		-v $(MD_PATH)/data/:/app/data:Z \
-		-e CONTAINER=true \
-		-e MD_PATH=/app \
+		-v $(MD_PATH)/data/:/md/data:Z \
+		-e MD_PATH=/md \
 		--restart unless-stopped \
-		$(REPOSITORY)/$(IMAGE):$(VERSION)
+		$(LOCAL_IMAGE)
 
-restart:
-	docker stop $(IMAGE)
-	docker rm $(IMAGE)
-	$(MAKE) start
+stop:
+	-$(CONTAINER_RUNTIME) stop $(IMAGE)
+	-$(CONTAINER_RUNTIME) rm $(IMAGE)
+
+restart: stop start
 
 bash:
-	docker exec -it $(IMAGE) bash
+	$(CONTAINER_RUNTIME) exec -it $(IMAGE) bash
 
+# The tests run in the service image (test/ is not copied into it).
+test: build
+	$(CONTAINER_RUNTIME) run --rm -e HOME=/tmp -e PYTHONUSERBASE=/tmp/pyuser -v $(CURDIR)/test:/app/test:ro,Z $(LOCAL_IMAGE) \
+		sh -c "pip install -q --user httpx && python -m unittest -v test/test_api.py"

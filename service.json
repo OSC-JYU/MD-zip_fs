@@ -1,45 +1,39 @@
 {
-    "local_url": "http://localhost:9004",
     "id": "md-zip_fs",
-    "type": "zip",
-    "api_type": "elg",
-    "adapter": "elg_fs",
-    "api": "/process",
     "name": "Zip",
+    "adapter": "elg_fs",
+    "category": "preparation",
+    "local_url": "http://localhost:9004",
+    "description": "Unpacks ZIP files into the files they contain; PDFs among them are split into pages as on any upload. Also packs sets for download.",
     "supported_types": [
         "zip"
     ],
     "supported_formats": [
         "zip"
     ],
-    "description": "zip file operations",
     "tasks": {
         "unzip": {
+            "name": "Unzip",
+            "description": "Unpacks the ZIP: each file in it becomes a file of the desk, in a new set.",
+            "output_set": "Files from zip",
+            "behaviour": "one-to-many",
             "params": {
-                "task": "unzip",
                 "allowed_extensions": ""
             },
             "params_help": {
                 "allowed_extensions": {
-                    "name": "allowed_extensions",
-                    "help": "Optional. Extract only these extensions (comma-separated), for example: pdf,txt,png",
-                    "description": "Optional. Extract only these extensions (comma-separated), for example: pdf,txt,png",
-                    "display": "textinput"
+                    "name": "Only these file types",
+                    "display": "textinput",
+                    "help": "Optional. Extensions to unpack, separated by commas (e.g. pdf, txt, jpg). Empty: every file."
                 }
-            },
-            "output_set": "Files from zip",
-            "name": "Unzip",
-            "description": "Unzip a zip file.",
-            "behaviour": "one-to-many"
+            }
         },
         "zip": {
-            "params": {
-                "task": "zip"
-            },
             "name": "Zip Set",
-            "description": "Create a zip archive from set files.",
-            "hidden": true,
-            "behaviour": "many-to-one"
+            "description": "Packs the files of a set into one ZIP for download (used by MessyDesk, not a cruncher).",
+            "filter": "internal",
+            "behaviour": "many-to-one",
+            "params": {}
         }
     }
 }

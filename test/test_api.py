@@ -1,178 +1,163 @@
+"""unzip in disk and HTTP mode, the set ZIP, the limits and the routes."""
+
+import importlib
 import io
 import json
 import os
 import sys
-import importlib
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from starlette.datastructures import UploadFile
 
 
-class ZipFsApiTests(unittest.IsolatedAsyncioTestCase):
+class LegacyNameInfo(zipfile.ZipInfo):
+    """A name as Windows tools store it: UTF-8 bytes without the UTF-8 flag."""
+
+    __slots__ = ()
+
+    def _encodeFilenameFlags(self):
+        return self.filename.encode("utf-8"), self.flag_bits & ~0x800
+
+
+class ZipFsTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.tempdir = tempfile.TemporaryDirectory()
-        cls.repo_root = Path(__file__).resolve().parents[1]
-        sys.path.insert(0, str(cls.repo_root))
-
+        cls.root = Path(cls.tempdir.name)
+        (cls.root / "data").mkdir()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         os.environ["MD_PATH"] = cls.tempdir.name
-        os.environ["MD_URL"] = "http://localhost:8200"
+        os.environ.pop("STORAGE_MODE", None)
+        os.environ["OUTPUT_DIR"] = str(cls.root / "output")
+        import md_storage
 
-        if "api" in sys.modules:
-            del sys.modules["api"]
+        importlib.reload(md_storage)
+        sys.modules.pop("api", None)
         cls.api = importlib.import_module("api")
 
     @classmethod
     def tearDownClass(cls):
         cls.tempdir.cleanup()
 
-    def _create_zip_in_md_path(self, rel_zip_path, entries):
-        abs_zip_path = Path(self.tempdir.name) / rel_zip_path
-        abs_zip_path.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(abs_zip_path, "w") as zf:
-            for name, content in entries.items():
-                zf.writestr(name, content)
-        return abs_zip_path
+    def make_zip(self, rel_path, entries, utf8_names=True):
+        path = self.root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in entries.items():
+                info = (zipfile.ZipInfo if utf8_names else LegacyNameInfo)(name)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, data)
+        return path
 
-    def _build_message(self, rel_zip_path):
-        return {
-            "service": {"id": "md-zip_fs"},
-            "task": {"id": "unzip", "params": {}},
-            "file": {
-                "@rid": "#79:18",
-                "project_rid": "#1:4",
-                "path": rel_zip_path,
-                "type": "zip",
-            },
-            "process": {"@rid": "#106:13"},
-            "output_set": "#127:5",
-            "userId": "#49:0",
-        }
+    def message(self, rel_path, task="unzip", **params):
+        return {"task": {"id": task, "params": params},
+                "file": {"@rid": "#79:18", "label": "letters.zip", "path": rel_path, "type": "zip"},
+                "process": {"@rid": "#106:13"}, "output_set": "#127:5", "userId": "#49:0"}
 
-    async def _call_process(self, payload):
-        content = json.dumps(payload).encode("utf-8")
-        upload = UploadFile(filename="request.json", file=io.BytesIO(content))
-        return await self.api.process_files(upload)
+    async def call(self, message, content=None):
+        upload = UploadFile(filename="message.json", file=io.BytesIO(json.dumps(message).encode()))
+        return await self.api.process_files(upload, content)
 
-    async def test_process_success_without_backend(self):
-        rel_zip_path = "data/dir_test/projects/1_4/files/a/b/c/source/source.zip"
-        self._create_zip_in_md_path(
-            rel_zip_path,
-            {
-                "images/hamburger.jpg": b"img-bytes",
-                "docs/readme.txt": b"hello",
-                "skip.bin": b"ignored",
-            },
-        )
+    def tmp(self):
+        return self.root / "data/db1/tmp"
 
-        message = self._build_message(rel_zip_path)
-        result = await self._call_process(message)
-
+    async def test_unzip_on_disk(self):
+        rel = "data/db1/projects/1_4/files/a/letters.zip"
+        self.make_zip(rel, {"letters/kirje_1.pdf": b"%PDF-1.4", "letters/notes.txt": b"hello", "scan.jpg": b"jpg"})
+        result = await self.call(self.message(rel))
+        files = result["response"]["files"]
         self.assertEqual(result["response"]["type"], "disk")
-        self.assertEqual(result["status"], "success")
-        self.assertEqual(result["total_files"], 3)
-        self.assertEqual(len(result["response"]["files"]), 3)
+        self.assertEqual([(f["label"], f["type"], f["extension"]) for f in files],
+                         [("kirje_1.pdf", "pdf", "pdf"), ("notes.txt", "text", "txt"), ("scan.jpg", "image", "jpg")])
+        self.assertEqual((self.tmp() / files[1]["path"]).read_bytes(), b"hello")
 
-    async def test_process_filters_by_allowed_extensions(self):
-        rel_zip_path = "data/dir_test/projects/1_4/files/a/b/c/source/mixed.zip"
-        self._create_zip_in_md_path(
-            rel_zip_path,
-            {
-                "docs/keep.txt": b"hello",
-                "docs/skip.bin": b"ignored",
-            },
-        )
+    async def test_junk_is_left_out_and_windows_names_are_recovered(self):
+        rel = "data/db1/projects/1_4/files/b/mac.zip"
+        self.make_zip(rel, {"__MACOSX/._kirje.txt": b"fork", "._kirje.txt": b"fork", ".DS_Store": b"x",
+                            "Thumbs.db": b"x", "päiväkirja ö.txt": b"text"}, utf8_names=False)
+        files = (await self.call(self.message(rel)))["response"]["files"]
+        self.assertEqual([f["label"] for f in files], ["päiväkirja ö.txt"])
 
-        message = self._build_message(rel_zip_path)
-        message["task"]["params"] = {"allowed_extensions": ["txt"]}
-        result = await self._call_process(message)
-
-        self.assertEqual(result["status"], "success")
-        self.assertEqual(result["total_files"], 1)
-        self.assertEqual(len(result["response"]["files"]), 1)
-        self.assertEqual(result["response"]["files"][0]["label"], "keep.txt")
-
-    async def test_rejects_path_traversal_without_backend(self):
-        message = self._build_message("../../etc/passwd")
-
+    async def test_extension_filter(self):
+        rel = "data/db1/projects/1_4/files/c/mixed.zip"
+        self.make_zip(rel, {"a.pdf": b"%PDF", "b.TXT": b"t", "c.exe": b"x"})
+        files = (await self.call(self.message(rel, allowed_extensions="pdf, .txt")))["response"]["files"]
+        self.assertEqual(sorted(f["label"] for f in files), ["a.pdf", "b.TXT"])
         with self.assertRaises(HTTPException) as ctx:
-            await self._call_process(message)
-
-        self.assertEqual(ctx.exception.status_code, 400)
-
-    async def test_returns_404_when_no_allowed_files_in_zip(self):
-        rel_zip_path = "data/dir_test/projects/1_4/files/a/b/c/source/no-allowed.zip"
-        self._create_zip_in_md_path(
-            rel_zip_path,
-            {
-                "docs/skip.bin": b"ignored",
-            },
-        )
-
-        message = self._build_message(rel_zip_path)
-        message["task"]["params"] = {"allowed_extensions": ["txt"]}
-
-        with self.assertRaises(HTTPException) as ctx:
-            await self._call_process(message)
-
+            await self.call(self.message(rel, allowed_extensions="png"))
         self.assertEqual(ctx.exception.status_code, 404)
 
-    async def test_invalid_or_broken_zip_returns_400(self):
-        rel_zip_path = "data/dir_test/projects/1_4/files/a/b/c/source/broken.zip"
-        abs_zip_path = Path(self.tempdir.name) / rel_zip_path
-        abs_zip_path.parent.mkdir(parents=True, exist_ok=True)
-        abs_zip_path.write_bytes(b"not-a-valid-zip")
-
-        message = self._build_message(rel_zip_path)
+    async def test_limits_refuse_bombs_and_leave_nothing(self):
+        rel = "data/db1/projects/1_4/files/d/bomb.zip"
+        self.make_zip(rel, {"zeros.txt": b"\0" * (12 * 1024 ** 2), "ok.txt": b"fine"})
+        before = set(os.listdir(self.tmp())) if self.tmp().exists() else set()
         with self.assertRaises(HTTPException) as ctx:
-            await self._call_process(message)
+            await self.call(self.message(rel))
+        self.assertEqual(ctx.exception.status_code, 413)
+        with patch.object(self.api, "MAX_FILES", 1), self.assertRaises(HTTPException):
+            await self.call(self.message(rel))
+        after = set(os.listdir(self.tmp())) if self.tmp().exists() else set()
+        self.assertEqual(after, before)
 
-        self.assertEqual(ctx.exception.status_code, 400)
-        self.assertIn("Invalid or corrupted zip file", str(ctx.exception.detail))
+    async def test_bad_zip_and_paths(self):
+        rel = "data/db1/projects/1_4/files/e/broken.zip"
+        (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / rel).write_bytes(b"not a zip")
+        for path, status in ((rel, 400), ("../../etc/passwd", 400), ("/etc/passwd", 400), ("data/db1/none.zip", 400)):
+            with self.assertRaises(HTTPException) as ctx:
+                await self.call(self.message(path))
+            self.assertEqual(ctx.exception.status_code, status, path)
 
-    async def test_zip_task_creates_archive_in_tmp_without_backend_callback(self):
-        data_root = Path(self.tempdir.name) / "data" / "dir_test"
-        src_dir = data_root / "projects" / "1_4" / "files" / "set_export"
-        src_dir.mkdir(parents=True, exist_ok=True)
+    async def test_unzip_over_http(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("dir/a.txt", "alpha")
+            z.writestr("b.png", b"png")
+        message = self.message("ignored.zip")
+        result = await self.call(message, UploadFile(filename="letters.zip", file=io.BytesIO(archive.getvalue())))
+        uris = result["response"]["uri"]
+        self.assertEqual(result["response"]["type"], "stored")
+        self.assertEqual([(u["label"], u["type"]) for u in uris], [("a.txt", "text"), ("b.png", "image")])
+        _, _, output_id, name = uris[0]["uri"].split("/")
+        self.assertEqual((self.root / "output" / output_id / name).read_text(), "alpha")
+        self.assertFalse((self.root / "output" / output_id / ".input.zip").exists())
 
-        file_a = src_dir / "a.txt"
-        file_b = src_dir / "b.jpg"
-        file_a.write_text("hello", encoding="utf-8")
-        file_b.write_bytes(b"jpg-bytes")
-
-        output_name = "set_export_test.zip"
+    async def test_set_zip_reports_done_without_an_output_file(self):
+        for name in ("a.txt", "b.txt"):
+            path = self.root / "data/db1/projects/1_4/files/f" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
         message = {
-            "task": {"id": "zip", "params": {}},
-            "set_rid": "#127:5",
-            "db_name": "dir_test",
-            "zip_output_name": output_name,
+            "task": {"id": "zip", "params": {}}, "set_rid": "#40:1", "db_name": "db1",
+            "zip_output_name": "files_40_1_abcd.zip", "file": {"@rid": "#40:1", "@type": "Set"},
             "set_files": [
-                {"path": "data/dir_test/projects/1_4/files/set_export/a.txt", "label": "a.txt"},
-                {"path": "data/dir_test/projects/1_4/files/set_export/b.jpg", "label": "b.jpg"},
+                {"path": "data/db1/projects/1_4/files/f/a.txt", "label": "page.txt"},
+                {"path": "data/db1/projects/1_4/files/f/b.txt", "label": "page.txt"},
+                {"path": "data/db1/projects/1_4/files/f/gone.txt", "label": "gone.txt"},
             ],
-            "userId": "#49:0",
         }
+        result = await self.call(message)
+        self.assertEqual(result["response"]["files"], [])
+        self.assertEqual((result["response"]["zipped_files"], result["response"]["skipped_files"]), (2, 1))
+        with zipfile.ZipFile(self.tmp() / "files_40_1_abcd.zip") as archive:
+            self.assertEqual(archive.namelist(), ["page.txt", "page (2).txt", "README.txt"])
+        self.assertFalse((self.tmp() / "files_40_1_abcd.zip.part").exists())
 
-        result = await self._call_process(message)
+    def test_routes(self):
+        from fastapi.testclient import TestClient
 
-        self.assertEqual(result["response"]["type"], "disk")
-        self.assertEqual(result["status"], "success")
-        self.assertEqual(result["zipped_files"], 2)
-        self.assertEqual(result["skipped_files"], 0)
-        self.assertEqual(len(result["response"]["files"]), 1)
-        self.assertEqual(result["response"]["files"][0]["label"], output_name)
-
-        zip_path = Path(self.tempdir.name) / "data" / "dir_test" / "tmp" / output_name
-        self.assertTrue(zip_path.exists())
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            names = set(zf.namelist())
-            self.assertIn("a.txt", names)
-            self.assertIn("b.jpg", names)
-            self.assertIn("README.txt", names)
+        client = TestClient(self.api.app)
+        config = client.get("/config").json()
+        self.assertEqual((config["id"], config["adapter"]), ("md-zip_fs", "elg_fs"))
+        self.assertEqual(config["tasks"]["zip"]["filter"], "internal")
+        self.assertTrue(client.get("/help").text.startswith("# Zip"))
+        self.assertEqual(client.get("/health").json()["status"], "ok")
+        self.assertEqual(client.get("/files/x/..%2F..%2Fapi.py").status_code, 404)
 
 
 if __name__ == "__main__":
