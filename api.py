@@ -15,6 +15,7 @@ import shutil
 import time
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -36,7 +37,15 @@ MAX_TOTAL_BYTES = int(os.getenv("ZIP_MAX_TOTAL_BYTES", str(20 * 1024 ** 3)))
 MAX_RATIO = float(os.getenv("ZIP_MAX_RATIO", "200"))
 OUTPUT_MAX_AGE_SECONDS = int(os.getenv("OUTPUT_MAX_AGE_SECONDS", str(24 * 3600)))
 
-app = FastAPI(title="MD-zip_fs", description="ZIP files for MessyDesk")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if md_storage.configured_md_root() is None:
+        raise RuntimeError("MD-zip_fs requires MD_PATH pointing to the MessyDesk root containing the shared data/ directory.")
+    log_event("info", "service_start", storage=md_storage.describe_mode())
+    yield
+
+
+app = FastAPI(title="MD-zip_fs", description="ZIP files for MessyDesk", lifespan=lifespan)
 
 
 def log_event(level: str, event: str, **fields):
@@ -169,6 +178,9 @@ def create_set_zip(message: Dict[str, Any]) -> Dict[str, Any]:
     set_files = message.get("set_files")
     if not isinstance(set_files, list) or not set_files:
         raise HTTPException(400, "Missing required field: set_files")
+    lineage = message.get("readme_markdown")
+    if lineage is not None and (not isinstance(lineage, str) or not lineage.strip()):
+        raise HTTPException(400, "Invalid readme_markdown")
     db_name = str(message.get("db_name") or os.getenv("DB_NAME", "messydesk"))
     if "/" in db_name or db_name.startswith("."):
         raise HTTPException(400, "Invalid db_name")
@@ -178,7 +190,8 @@ def create_set_zip(message: Dict[str, Any]) -> Dict[str, Any]:
     final_path = tmp_dir / name
     partial_path = tmp_dir / (name + ".part")
 
-    zipped, skipped, used = [], 0, set()
+    readme_name = "README.md"
+    zipped, skipped, used = 0, 0, {readme_name}
     try:
         with zipfile.ZipFile(partial_path, "w", compression=zipfile.ZIP_STORED) as archive:
             for entry in set_files:
@@ -187,25 +200,24 @@ def create_set_zip(message: Dict[str, Any]) -> Dict[str, Any]:
                 except md_storage.StorageError:
                     skipped += 1
                     continue
-                arcname = unique_arcname(os.path.basename(str(entry.get("original_filename") or entry.get("label") or source.name)), used)
+                filename = os.path.basename(str(entry.get("original_filename") or entry.get("label") or source.name))
+                arcname = unique_arcname(readme_name if filename.lower() == readme_name.lower() else filename, used)
                 archive.write(source, arcname=arcname)
-                zipped.append(arcname)
+                zipped += 1
             if not zipped:
                 raise HTTPException(404, "No files of the set were found")
             readme = [
-                "MessyDesk set",
-                f"Created: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
-                f"Set: {message.get('set_rid') or 'unknown'}",
-                f"Files: {len(zipped)}" + (f" ({skipped} could not be found)" if skipped else ""),
-                "",
-                *zipped,
+                (lineage or "# MessyDesk set\n\nProcessing history was not supplied for this export.").rstrip(),
+                "", "## About this export", "",
+                f"Exported on {time.strftime('%Y-%m-%d at %H:%M UTC', time.gmtime())}. "
+                f"Files included: {zipped}." + (f" Files not found: {skipped}." if skipped else ""),
             ]
-            archive.writestr(unique_arcname("README.txt", used), "\n".join(readme) + "\n")
+            archive.writestr(readme_name, "\n".join(readme) + "\n")
         # MessyDesk serves the ZIP as soon as it exists, so it appears only when complete
         os.replace(partial_path, final_path)
     finally:
         partial_path.unlink(missing_ok=True)
-    return {"zip_output_name": name, "zipped_files": len(zipped), "skipped_files": skipped}
+    return {"zip_output_name": name, "zipped_files": zipped, "skipped_files": skipped}
 
 
 # ---- routes -------------------------------------------------------------------------------
@@ -315,5 +327,4 @@ if __name__ == "__main__":
     import uvicorn
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    log_event("info", "service_start", storage=md_storage.describe_mode())
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "9004")))

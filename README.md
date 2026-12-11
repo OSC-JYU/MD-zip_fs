@@ -6,7 +6,7 @@ tasks are in [service.json](service.json) (served at `/config`).
 | Task | Input | Output |
 |---|---|---|
 | `unzip` | a ZIP file | every file in it (`label` = its name, `type` by extension: pdf, image, json, csv, zip, text) |
-| `zip` (internal, set download) | `set_files`, `zip_output_name`, `db_name` | `data/<db>/tmp/<zip_output_name>`, no output file |
+| `zip` (internal, set download) | `set_files`, `zip_output_name`, `db_name`, optional `readme_markdown` | `data/<db>/tmp/<zip_output_name>`, no output file |
 
 `unzip`:
 
@@ -20,7 +20,9 @@ tasks are in [service.json](service.json) (served at `/config`).
 
 `zip` is what MessyDesk's set download (`POST /api/sets/{rid}/files/zip/jobs`) publishes. The
 archive is written as `<name>.part` and renamed when complete, since MessyDesk serves it as soon
-as it exists. Files keep their labels (`name (2).ext` for duplicates), plus a `README.txt`. The
+as it exists. Files keep their labels (`name (2).ext` for duplicates). The root `README.md` combines
+the processing history supplied by MessyDesk with a count of the archived files. An input named
+`README.md` is renamed like a duplicate. The
 answer has no output files, so the consumer only reports the job done; the archive is not a file
 of the desk.
 
@@ -28,8 +30,11 @@ of the desk.
 
 - **Disk** (`elg_fs`) when `MD_PATH` points at the MessyDesk root (the directory with `data/`):
   the ZIP is read from `message.file.path`, files go to `MD_PATH/data/<db>/tmp/`.
-- **HTTP** (`elg`) otherwise, or with `STORAGE_MODE=http`: the ZIP is the `content` upload and the
+- **HTTP** (`elg`) only when explicitly selected with `STORAGE_MODE=http`: the ZIP is the `content` upload and the
   files are served once from `/files/<id>/<name>`. `zip` needs disk mode.
+
+Startup requires a valid `MD_PATH` in both modes. MD-zip_fs refuses to start if the shared `data/`
+directory cannot be found, rather than falling back to HTTP mode.
 
 `/config` reports the adapter of the mode; `SERVICE_ID`, `SERVICE_NAME`, `SERVICE_ADAPTER` and
 `SERVICE_LOCAL_URL` override its fields (`md_service.py`, shared by the Python services).

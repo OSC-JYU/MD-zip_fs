@@ -135,7 +135,9 @@ class ZipFsTests(unittest.IsolatedAsyncioTestCase):
         message = {
             "task": {"id": "zip", "params": {}}, "set_rid": "#40:1", "db_name": "db1",
             "zip_output_name": "files_40_1_abcd.zip", "file": {"@rid": "#40:1", "@type": "Set"},
+            "readme_markdown": "# Exported set\n\n## How the set was made\n\nUsed OCR.",
             "set_files": [
+                {"path": "data/db1/projects/1_4/files/f/a.txt", "label": "README.md"},
                 {"path": "data/db1/projects/1_4/files/f/a.txt", "label": "page.txt"},
                 {"path": "data/db1/projects/1_4/files/f/b.txt", "label": "page.txt"},
                 {"path": "data/db1/projects/1_4/files/f/gone.txt", "label": "gone.txt"},
@@ -143,21 +145,39 @@ class ZipFsTests(unittest.IsolatedAsyncioTestCase):
         }
         result = await self.call(message)
         self.assertEqual(result["response"]["files"], [])
-        self.assertEqual((result["response"]["zipped_files"], result["response"]["skipped_files"]), (2, 1))
+        self.assertEqual((result["response"]["zipped_files"], result["response"]["skipped_files"]), (3, 1))
         with zipfile.ZipFile(self.tmp() / "files_40_1_abcd.zip") as archive:
-            self.assertEqual(archive.namelist(), ["page.txt", "page (2).txt", "README.txt"])
+            self.assertEqual(archive.namelist(), ["README (2).md", "page.txt", "page (2).txt", "README.md"])
+            self.assertEqual(archive.read("README (2).md"), b"a.txt")
+            readme = archive.read("README.md").decode()
+            self.assertIn(message["readme_markdown"], readme)
+            self.assertIn("Files included: 3. Files not found: 1.", readme)
+            self.assertNotIn("page.txt", readme)
         self.assertFalse((self.tmp() / "files_40_1_abcd.zip.part").exists())
 
     def test_routes(self):
         from fastapi.testclient import TestClient
 
-        client = TestClient(self.api.app)
-        config = client.get("/config").json()
-        self.assertEqual((config["id"], config["adapter"]), ("md-zip_fs", "elg_fs"))
-        self.assertEqual(config["tasks"]["zip"]["filter"], "internal")
-        self.assertTrue(client.get("/help").text.startswith("# Zip"))
-        self.assertEqual(client.get("/health").json()["status"], "ok")
-        self.assertEqual(client.get("/files/x/..%2F..%2Fapi.py").status_code, 404)
+        with TestClient(self.api.app) as client:
+            config = client.get("/config").json()
+            self.assertEqual((config["id"], config["adapter"]), ("md-zip_fs", "elg_fs"))
+            self.assertEqual(config["tasks"]["zip"]["filter"], "internal")
+            self.assertTrue(client.get("/help").text.startswith("# Zip"))
+            self.assertEqual(client.get("/health").json()["status"], "ok")
+            self.assertEqual(client.get("/files/x/..%2F..%2Fapi.py").status_code, 404)
+
+    def test_startup_rejects_missing_or_invalid_md_path(self):
+        from fastapi.testclient import TestClient
+
+        for value in (None, "  ", str(self.root / "missing")):
+            with self.subTest(md_path=value), patch.dict(os.environ):
+                if value is None:
+                    os.environ.pop("MD_PATH", None)
+                else:
+                    os.environ["MD_PATH"] = value
+                with self.assertRaisesRegex(RuntimeError, r"requires MD_PATH.*shared data/"):
+                    with TestClient(self.api.app):
+                        self.fail("service started without a usable MD_PATH")
 
 
 if __name__ == "__main__":

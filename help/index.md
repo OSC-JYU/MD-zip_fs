@@ -22,5 +22,5 @@ well (a "ZIP bomb"). Split very large collections into several ZIPs.
 
 ## Downloading a set
 
-The **Download set** button of a set packs its files into one ZIP, with a `README.txt` that
-lists them. This also uses the Zip service, so it must be running.
+The **Download set** button packs the files into one ZIP. Its `README.md` describes the processing
+history supplied by MessyDesk and gives the number of files packed. The Zip service must be running.

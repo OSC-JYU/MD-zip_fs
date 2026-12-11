@@ -22,10 +22,7 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger("md-storage")
 
 
-def resolve_md_root() -> Optional[Path]:
-    storage_mode = (os.getenv("STORAGE_MODE") or os.getenv("FILE_STORAGE_MODE") or "").strip().lower()
-    if storage_mode == "http":
-        return None
+def configured_md_root() -> Optional[Path]:
     raw = os.getenv("MD_PATH", "").strip()
     if not raw:
         return None
@@ -34,8 +31,12 @@ def resolve_md_root() -> Optional[Path]:
         root = root.parent
     if (root / "data").is_dir():
         return root
-    logger.warning("MD_PATH=%s has no data/ directory, using HTTP mode", raw)
     return None
+
+
+def resolve_md_root() -> Optional[Path]:
+    storage_mode = (os.getenv("STORAGE_MODE") or os.getenv("FILE_STORAGE_MODE") or "").strip().lower()
+    return None if storage_mode == "http" else configured_md_root()
 
 
 MD_ROOT = resolve_md_root()
